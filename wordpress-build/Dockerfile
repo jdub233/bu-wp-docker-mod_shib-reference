@@ -42,7 +42,7 @@ RUN if [ "$NEEDS_EOL_WORKAROUND" = "true" ]; then \
       sed -i 's|deb.debian.org/debian|archive.debian.org/debian|g; s|security.debian.org/debian-security|archive.debian.org/debian-security|g' /etc/apt/sources.list && \
       echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid-until; \
     fi
-    
+
 ######## FOR OLDER DEBIAN VERSIONS OUT OF LONG TERM SUPPORT ########
 # Redirect apt to a pinned snapshot. Rewrites only the mirror host, preserving suite
 # names, so the expired-Release and drained-pool failures both go away while the
@@ -57,8 +57,6 @@ RUN if [ -n "$DEBIAN_SNAPSHOT" ]; then \
       echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid-until && \
       grep '^deb' /etc/apt/sources.list; \
     fi
-   
-
 
 # Install client utils & tools
 RUN apt-get update && \
@@ -91,6 +89,9 @@ RUN mkdir -p /usr/src/php/ext && \
     docker-php-ext-install igbinary
 
 # Install Redis extension with igbinary support
+# Unlike docker-php-ext-install (used above for igbinary), a raw make install builds
+# the extension without enabling it. Omit the enable and class Redis never exists, so
+# the redis-cache dropin silently falls back to its bundled Predis client.
 RUN cd /tmp && \
     git clone https://github.com/phpredis/phpredis.git && \
     cd phpredis && \
@@ -136,7 +137,9 @@ RUN sed -i '/exec "$@"/i\source /usr/local/bin/docker-entrypoint-baseline.sh' /u
 # -----------------------------------------------------------
 # Overlays an exact WordPress core release on top of the base image's core, for base
 # images on a branch Docker Hub has stopped rebuilding. Empty = use the base image's
-# core, which is the normal case.
+# core, which is the normal case. Last in the stage so a core bump doesn't invalidate
+# the extension compiles above. The grep is a build gate, not decoration.
+# Rationale, constraints and test results: docs/wordpress-core-pinning.md
 ARG WORDPRESS_CORE_VERSION
 
 RUN set -eux; \
@@ -164,10 +167,12 @@ ARG CACHEBUST=1
 # This line changes with every build when CACHEBUST is modified
 RUN echo "Cache bust: $CACHEBUST"
 
-# Install dependencies for WordPress code acquisition
+# Install dependencies for WordPress code acquisition.
+# Keep ca-certificates explicit: debian:*-slim has no CA bundle and subversion fails without it.
+
 RUN apt update -y && \
     apt upgrade -y && \
-    apt install git wget dos2unix xxd -y && \
+    apt install git subversion ca-certificates dos2unix xxd -y && \
     mkdir -p /tmp/repos
 
 # Copy and run build script
