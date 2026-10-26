@@ -73,15 +73,18 @@ uninitialized_baseline() {
   [ -n "$(grep 'localhost' $WORDPRESS_CONF)" ] && true || false
 }
 
-MU_PLUGIN_LOADER='/var/www/html/wp-content/mu-plugins/loader.php'
 check_mu_plugin_loader() {
-  if [ -f $MU_PLUGIN_LOADER ] ; then
+  # Use WP_PATH set in main execution block (defaults to /var/www/html if not set)
+  local wp_path="${WP_PATH:-/var/www/html}"
+  local mu_plugin_loader="${wp_path}/wp-content/mu-plugins/loader.php"
+  
+  if [ -f "$mu_plugin_loader" ] ; then
     echo "mu_plugin_loader already generated..."
   else
     echo "generate_mu_plugin_loader..."
     wp bu-core generate-mu-plugin-loader \
-      --path=/var/www/html \
-      --require=/var/www/html/wp-content/mu-plugins/bu-core/src/wp-cli.php
+      --path="$wp_path" \
+      --require="${wp_path}/wp-content/mu-plugins/bu-core/src/wp-cli.php"
   fi
 }
 
@@ -102,24 +105,32 @@ check_wordpress_install() {
 }
 
 setup_redis() {
+  # Use WP_PATH set in main execution block (defaults to /var/www/html if not set)
+  local wp_path="${WP_PATH:-/var/www/html}"
+  
   # If there is a REDIS_HOST and REDIS_PORT available in the environment, add them as wp config values.
   if [ -n "${REDIS_HOST:-}" ] && [ -n "${REDIS_PORT:-}" ] ; then
     echo "Redis host detected, setting up Redis..."
-    wp config set WP_REDIS_HOST $REDIS_HOST --add --type=constant
-    wp config set WP_REDIS_PORT $REDIS_PORT --add --type=constant
+    wp config set WP_REDIS_HOST "$REDIS_HOST" --add --type=constant --path="$wp_path"
+    wp config set WP_REDIS_PORT "$REDIS_PORT" --add --type=constant --path="$wp_path"
 
-   wp config set WP_REDIS_IGBINARY true --raw --add --type=constant
+    # phpredis is built with igbinary support, but the dropin needs this constant also
+    # before it will use igbinary. --raw writes a real boolean, not the string "true".
+    # Flush the object cache when changing this: the dropin calls igbinary_unserialize
+    # unconditionally, so entries in the other format warn and return NULL, which
+    # callers testing for false read as a cached null rather than a miss.
+    wp config set WP_REDIS_IGBINARY true --raw --add --type=constant --path="$wp_path"
 
     # If there is a REDIS_PASSWORD available in the environment, add it as a wp config value.
     if [ -n "${REDIS_PASSWORD:-}" ] ; then
-      wp config set WP_REDIS_PASSWORD $REDIS_PASSWORD --add --type=constant
+      wp config set WP_REDIS_PASSWORD "$REDIS_PASSWORD" --add --type=constant --path="$wp_path"
     fi
 
     # If the redis-cache plugin is available, create the object-cache.php file and network activate the plugin.
-    if wp plugin is-installed redis-cache ; then
+    if wp plugin is-installed redis-cache --path="$wp_path" ; then
       echo "redis-cache plugin detected, setting up object cache..."
-      wp plugin activate redis-cache
-      wp redis update-dropin
+      wp plugin activate redis-cache --path="$wp_path"
+      wp redis update-dropin --path="$wp_path"
     fi
 
   fi
@@ -133,7 +144,7 @@ includeShibbolethConfig() {
 # Replace a placeholder in s3proxy.conf with the actual s3proxy host value.
 setS3ProxyHost() {
   echo "setS3ProxyHost..."
-  sed -i 's|S3PROXY_HOST_PLACEHOLDER|'$S3PROXY_HOST'|g' $S3PROXY_CONF
+  sed -i 's|S3PROXY_HOST_PLACEHOLDER|'${S3PROXY_HOST}'|g' $S3PROXY_CONF
 }
 
 # Append an include statement for s3proxy.conf as a new line in wordpress.conf directly below a placeholder.
@@ -203,7 +214,50 @@ if [ "${SHELL:-}" == 'true' ] ; then
   tail -f /dev/null
 else
 
-  check_wordpress_install
+  # JOB_PROCESSOR_MODE: Ephemeral containers running WP-CLI job processing tasks.
+  # In job mode, WordPress files remain in /usr/src/wordpress (never copied to /var/www/html)
+  # because parent entrypoint only copies files when running Apache/PHP-FPM.
+  if [ "${JOB_PROCESSOR_MODE:-}" == 'true' ] ; then
+    WP_PATH="/usr/src/wordpress"
+    
+    # Fix hardcoded /var/www/html paths in WORDPRESS_CONFIG_EXTRA environment variable.
+    # The wp-config.php uses getenv_docker() to read this at runtime, so we must fix
+    # the environment variable itself, not the config file.
+    if [ -n "${WORDPRESS_CONFIG_EXTRA:-}" ]; then
+      echo "Fixing paths in WORDPRESS_CONFIG_EXTRA for job processor mode..."
+      export WORDPRESS_CONFIG_EXTRA="$(echo "$WORDPRESS_CONFIG_EXTRA" | sed 's|/var/www/html|/usr/src/wordpress|g')"
+    fi
+    
+    # Job mode needs wp-config.php but parent entrypoint skips creation for WP-CLI commands.
+    # Generate it from wp-config-docker.php template if WORDPRESS_* env vars are present.
+    cd "$WP_PATH"
+    if [ ! -s wp-config.php ] && [ -n "${WORDPRESS_DB_HOST:-}" ]; then
+      if [ -s wp-config-docker.php ]; then
+        echo "Creating wp-config.php from environment variables for job processor..."
+        awk '
+          /put your unique phrase here/ {
+            cmd = "head -c1m /dev/urandom | sha1sum | cut -d\\  -f1"
+            cmd | getline str
+            close(cmd)
+            gsub("put your unique phrase here", str)
+          }
+          { print }
+        ' wp-config-docker.php > wp-config.php
+      fi
+    fi
+  else
+    WP_PATH="/var/www/html"
+  fi
+
+  # Skip WordPress installation check in job mode to avoid slow multisite-install.
+  # Database is already initialized by persistent WordPress containers.
+  # All other setup is preserved because:
+  #   - check_mu_plugin_loader: site-manager plugin loads through MU loader
+  #   - setup_redis: Jobs need Redis for cache flushing operations
+  #   - setVirtualHost: WP-CLI needs multisite URL context
+  if [ "${JOB_PROCESSOR_MODE:-}" != 'true' ] ; then
+    check_wordpress_install
+  fi
 
   check_mu_plugin_loader
 
